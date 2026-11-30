@@ -40,9 +40,10 @@ issue       creates EMAIL/KIND[-DEVICE].YYYYMMDD.{key.pem,csr.pem,crt.pem,p12}, 
             the file names and the .p12 friendly name, not into the certificate.
 sign-csr    reads a public SMIME MAILBOX REQUEST block on stdin: a named EC
             P-256 signing CSR followed by an RSA (3072 or larger) encryption CSR.
-            Shows the mailbox and both SHA-256 fingerprints on stderr, requires
-            'OK' from the controlling terminal, and asks there for the CA key
-            passphrase if needed. Prints one SMIME MAILBOX RESPONSE block.
+            Shows the mailbox, CSR fingerprints and CA fingerprint on stderr.
+            Requires 'OK' and, if needed, the CA key passphrase from the controlling
+            terminal. Prints one SMIME MAILBOX RESPONSE block containing the
+            signing certificate, encryption certificate, and public CA certificate.
             Does not receive or generate leaf private keys.
 export-p12  writes CERT.p12 again, e.g. after a failed issue; with --legacy writes
             CERT-legacy.p12 with SHA-1/3DES for importers that reject AES.
@@ -166,13 +167,13 @@ cert_email() {
 	"$OPENSSL" x509 -in "$1" -noout -email | { IFS= read -r line || true; printf '%s' "$line"; }
 }
 
-# verify_cert CERT EMAIL [PURPOSE]
+# verify_cert CERT EMAIL [PURPOSE [CAFILE]]
 verify_cert() {
 	local -a purpose=()
 	[ -z "${3:-}" ] || purpose=(-purpose "$3")
 	"$OPENSSL" verify \
 		-x509_strict \
-		-CAfile ca.crt.pem \
+		-CAfile "${4:-ca.crt.pem}" \
 		-no-CApath \
 		-no-CAstore \
 		${purpose[@]+"${purpose[@]}"} \
@@ -531,7 +532,7 @@ check_mailbox_cert() {
 	awk -F '\t' -v serial="${serial#serial=}" \
 		'$1 == "V" && toupper($4) == toupper(serial) { found = 1 } END { exit !found }' \
 		ca-db/index.txt || die "$cert is not a valid issuance in the CA database"
-	verify_cert "$cert" "$email" "$purpose" ||
+	verify_cert "$cert" "$email" "$purpose" "$STAGE/ca.crt.pem" ||
 		die "$cert does not verify for mailbox $email and purpose $purpose"
 	subject=$("$OPENSSL" x509 -in "$cert" -noout -subject -nameopt sep_comma_plus,sname,utf8)
 	[ "$subject" = "subject=CN=$name" ] || die "$cert has a different subject"
@@ -558,7 +559,7 @@ email:$email" ] || die "$cert does not have the exact $kind mailbox profile"
 
 cmd_sign_csr() (
 	local name='' email='' days=$CERT_DAYS
-	local signing_fp encryption_fp approval ca_pass cert kind key_usage
+	local signing_fp encryption_fp ca_fp approval ca_pass cert kind key_usage
 	local lock=ca-db/.sign-csr.lock
 	# Reserve stdout for the completed wire response, even if a helper logs.
 	exec 8>&1 1>&2
@@ -599,6 +600,13 @@ cmd_sign_csr() (
 	mkdir "$lock" || die "another sign-csr is using the CA database ($lock)"
 	trap 'rm -rf "$STAGE"; rmdir "$lock"' EXIT
 
+	# Use the same public issuer for approval, issuance, verification and reply.
+	"$OPENSSL" x509 -in ca.crt.pem -out "$STAGE/ca.crt.pem" ||
+		die "cannot snapshot the CA certificate"
+	ca_fp=$("$OPENSSL" x509 -in "$STAGE/ca.crt.pem" -outform DER |
+		"$OPENSSL" dgst -sha256 -r | awk '{ print $1 }') ||
+		die "cannot fingerprint the CA certificate"
+
 	# A previously signed key must not mint another certificate on replay.
 	# Recover matching certificates from OpenSSL's archive, including after a
 	# run that committed only the first certificate or couldn't publish them.
@@ -621,12 +629,13 @@ cmd_sign_csr() (
 		' ca-db/index.txt.attr; then
 			die "the CA database must allow shared subjects (unique_subject = no)"
 		fi
-		"$OPENSSL" x509 -in ca.crt.pem -noout -checkend $((days * 86400)) >/dev/null ||
+		"$OPENSSL" x509 -in "$STAGE/ca.crt.pem" -noout -checkend $((days * 86400)) >/dev/null ||
 			die "the CA expires within $days days: lower --days or create a new CA"
 	fi
 	printf 'Mailbox: %s\nCommon name: %s\nValidity: %s days\n' "$email" "$name" "$days" >&2
 	printf 'Signing: named EC P-256, digitalSignature (SHA-256 CSR %s)\n' "$signing_fp" >&2
 	printf 'Encryption: RSA >=3072, keyEncipherment (SHA-256 CSR %s)\n' "$encryption_fp" >&2
+	printf 'CA SHA-256 (DER): %s\n' "$ca_fp" >&2
 	printf 'Approve this pair? Type OK: ' >&2
 	IFS= read -r -u 9 approval && [ "$approval" = OK ] || die "mailbox pair not approved"
 	if [ ! -f "$STAGE/signing.crt.pem" ] || [ ! -f "$STAGE/encryption.crt.pem" ]; then
@@ -636,14 +645,14 @@ cmd_sign_csr() (
 		check_key_pass ca.key.pem "$ca_pass"
 		# Use the initialized CA's database and keys with our own policy.
 		# Do not inherit older ca.cnf settings that copy request extensions.
-		cat >"$STAGE/ca.cnf" <<'EOF'
+		cat >"$STAGE/ca.cnf" <<EOF
 [ca]
 default_ca = mailbox_ca
 
 [mailbox_ca]
 database = ./ca-db/index.txt
 new_certs_dir = ./ca-db/newcerts
-certificate = ./ca.crt.pem
+certificate = $STAGE/ca.crt.pem
 private_key = ./ca.key.pem
 serial = ./ca-db/serial
 default_md = sha256
@@ -669,7 +678,7 @@ EOF
 		done
 	fi
 	exec 9>&-
-	cat "$STAGE/signing.crt.pem" "$STAGE/encryption.crt.pem" >"$STAGE/response.pem"
+	cat "$STAGE/signing.crt.pem" "$STAGE/encryption.crt.pem" "$STAGE/ca.crt.pem" >"$STAGE/response.pem"
 	"$OPENSSL" base64 -in "$STAGE/response.pem" -out "$STAGE/response.b64"
 	{
 		printf '%s\n' '-----BEGIN SMIME MAILBOX RESPONSE-----'
