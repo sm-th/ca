@@ -20,6 +20,7 @@ usage() {
 Usage:
   $PROG init [--name NAME] [--days N]
   $PROG issue signing|encryption [--rsa] [--device DEVICE] [--email EMAIL] [--name NAME] [--days N]
+  $PROG sign-csr --email EMAIL --name NAME [--days N] REQUEST_DIR RESULT_DIR
   $PROG export-p12 CERT [--legacy]
   $PROG export-key CERT | COMMAND
   $PROG cert-mail CERT [--encryption-cert CERT] [--to EMAIL] [--subject TEXT] > mail.eml
@@ -37,6 +38,11 @@ issue       creates EMAIL/KIND[-DEVICE].YYYYMMDD.{key.pem,csr.pem,crt.pem,p12}, 
             Signing and encryption use separate keys, also for a bot.
             --device names the device the key is for (e.g. iphone); it goes into
             the file names and the .p12 friendly name, not into the certificate.
+sign-csr    signs signing.csr.pem (named EC P-256) and encryption.csr.pem
+            (RSA 3072 or larger) from REQUEST_DIR for the explicit mailbox.
+            Reviews both fingerprints, asks for 'yes' and then the CA key
+            passphrase if needed, and creates RESULT_DIR with the two public
+            certificates only. RESULT_DIR must not exist.
 export-p12  writes CERT.p12 again, e.g. after a failed issue; with --legacy writes
             CERT-legacy.p12 with SHA-1/3DES for importers that reject AES.
 export-key  prints the private key as unencrypted PKCS#8 PEM to stdout, for
@@ -275,6 +281,34 @@ EOF
 	"$OPENSSL" x509 -in ca.crt.pem -noout -subject -dates -fingerprint -sha256
 }
 
+# sign_leaf CONFIG CSR CERT EMAIL KEY_USAGE DAYS CA_PASS [CA_OPTION...]
+sign_leaf() {
+	local config=$1 csr=$2 cert=$3 email=$4 key_usage=$5 days=$6 ca_pass=$7
+	shift 7
+	cat >"$STAGE/ext.cnf" <<EOF
+[leaf]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,$key_usage
+extendedKeyUsage = emailProtection
+subjectAltName = email:$email
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+EOF
+	# Some older local ca.cnf files reference $ENV::SMIME_EMAIL.
+	SMIME_EMAIL=$email "$OPENSSL" ca \
+		-config "$config" \
+		-extfile "$STAGE/ext.cnf" \
+		-extensions leaf \
+		-days "$days" \
+		-in "$csr" \
+		-out "$cert" \
+		-passin fd:3 \
+		-notext \
+		-batch \
+		"$@" \
+		3< <(printf '%s\n' "$ca_pass")
+}
+
 cmd_issue() {
 	local profile='' name=$SMIME_NAME email=$SMIME_EMAIL days=$CERT_DAYS rsa='' device=''
 	local key_usage purpose kind base f ca_pass key_pass p12_pass
@@ -353,28 +387,8 @@ cmd_issue() {
 		-out "$STAGE/$base.csr.pem" \
 		3< <(printf '%s\n' "$key_pass")
 
-	cat >"$STAGE/ext.cnf" <<EOF
-[leaf]
-basicConstraints = critical,CA:FALSE
-keyUsage = critical,$key_usage
-extendedKeyUsage = emailProtection
-subjectAltName = email:$email
-subjectKeyIdentifier = hash
-authorityKeyIdentifier = keyid:always
-EOF
-	# SMIME_EMAIL in the environment: hand-made ca.cnf files may reference
-	# $ENV::SMIME_EMAIL, and OpenSSL refuses to load them when it is unset.
-	SMIME_EMAIL=$email "$OPENSSL" ca \
-		-config ca.cnf \
-		-extfile "$STAGE/ext.cnf" \
-		-extensions leaf \
-		-days "$days" \
-		-in "$STAGE/$base.csr.pem" \
-		-out "$STAGE/$base.crt.pem" \
-		-passin fd:3 \
-		-notext \
-		-batch \
-		3< <(printf '%s\n' "$ca_pass")
+	sign_leaf ca.cnf "$STAGE/$base.csr.pem" "$STAGE/$base.crt.pem" \
+		"$email" "$key_usage" "$days" "$ca_pass"
 
 	# The CA database now records the certificate: keep key and certificate.
 	mkdir -p "$email"
@@ -388,6 +402,229 @@ EOF
 	"$OPENSSL" x509 -in "$base.crt.pem" -noout -serial -subject -dates -ext subjectAltName,keyUsage
 	printf 'Created %s\n' "${outputs[*]}"
 }
+
+# Snapshot the public request before approval. Some OpenSSL 3 versions report
+# failed request self-signature verification on stderr but still exit zero.
+check_mailbox_csr() {
+	local kind=$1 source=$2 stem="$STAGE/$1" result algorithm key
+	local rsa_bits='^Public-Key: \(([0-9]+) bit\)'
+	if ! result=$(LC_ALL=C "$OPENSSL" req -config /dev/null -in "$source" \
+		-inform PEM -verify -out "$stem.csr.pem" 2>&1) ||
+		[ "$result" != 'Certificate request self-signature verify OK' ]; then
+		die "$kind CSR self-signature verification failed"
+	fi
+	"$OPENSSL" req -config /dev/null -in "$stem.csr.pem" -noout -pubkey >"$stem.pub.pem" ||
+		die "cannot read the $kind CSR public key"
+	"$OPENSSL" pkey -pubin -in "$stem.pub.pem" -pubcheck -noout >/dev/null ||
+		die "$kind CSR has an invalid public key"
+	# OpenSSL preserves named vs explicit EC parameters when exporting SPKI.
+	algorithm=$(LC_ALL=C "$OPENSSL" asn1parse -in "$stem.pub.pem" |
+		awk '/prim: *OBJECT *:/ { sub(/^.*OBJECT *:/, ""); print }') ||
+		die "cannot read the $kind CSR key algorithm"
+	case $kind in
+	signing)
+		[ "$algorithm" = $'id-ecPublicKey\nprime256v1' ] ||
+			die "signing CSR must use named EC P-256"
+		"$OPENSSL" ec -pubin -in "$stem.pub.pem" -conv_form uncompressed \
+			-pubout -out "$stem.uncompressed.pem" 2>/dev/null ||
+			die "cannot normalize the signing CSR public key"
+		;;
+	encryption)
+		[ "$algorithm" = rsaEncryption ] || die "encryption CSR must use RSA"
+		key=$(LC_ALL=C "$OPENSSL" pkey -pubin -in "$stem.pub.pem" -text_pub -noout)
+		[[ $key =~ $rsa_bits ]] && [ "${BASH_REMATCH[1]}" -ge 3072 ] ||
+			die "encryption CSR must use RSA 3072 or larger"
+		;;
+	esac
+	"$OPENSSL" req -config /dev/null -in "$stem.csr.pem" -outform DER |
+		"$OPENSSL" dgst -sha256 -r | awk '{ print $1 }'
+}
+
+mailbox_key_matches() {
+	local kind=$1 public_key=$2
+	cmp -s "$public_key" "$STAGE/$kind.pub.pem" ||
+		{ [ "$kind" = signing ] &&
+			"$OPENSSL" ec -pubin -in "$public_key" -conv_form uncompressed \
+				-param_enc named_curve -pubout 2>/dev/null |
+				cmp -s - "$STAGE/signing.uncompressed.pem"; }
+}
+
+# OpenSSL prints timestamps in GMT with English month names. Accept both BSD
+# and GNU date to compare the validity of an existing certificate on replay.
+cert_time_epoch() {
+	LC_ALL=C date -u -j -f '%b %e %T %Y GMT' "$1" +%s 2>/dev/null ||
+		LC_ALL=C date -u -d "$1" +%s
+}
+
+check_mailbox_cert() {
+	local kind=$1 cert=$2 email=$3 name=$4 days=$5 usage purpose subject extensions
+	local serial dates before start end duration
+	case $kind in
+	signing) usage='Digital Signature'; purpose=smimesign ;;
+	encryption) usage='Key Encipherment'; purpose=smimeencrypt ;;
+	esac
+	serial=$("$OPENSSL" x509 -in "$cert" -noout -serial)
+	awk -F '\t' -v serial="${serial#serial=}" \
+		'$1 == "V" && toupper($4) == toupper(serial) { found = 1 } END { exit !found }' \
+		ca-db/index.txt || die "$cert is not a valid issuance in the CA database"
+	verify_cert "$cert" "$email" "$purpose" ||
+		die "$cert does not verify for mailbox $email and purpose $purpose"
+	subject=$("$OPENSSL" x509 -in "$cert" -noout -subject -nameopt sep_comma_plus,sname,utf8)
+	[ "$subject" = "subject=CN=$name" ] || die "$cert has a different subject"
+	extensions=$(LC_ALL=C "$OPENSSL" x509 -in "$cert" -noout \
+		-ext basicConstraints,keyUsage,extendedKeyUsage,subjectAltName |
+		awk '{$1=$1; print}')
+	[ "$extensions" = "X509v3 Basic Constraints: critical
+CA:FALSE
+X509v3 Key Usage: critical
+$usage
+X509v3 Extended Key Usage:
+E-mail Protection
+X509v3 Subject Alternative Name:
+email:$email" ] || die "$cert does not have the exact $kind mailbox profile"
+	dates=$("$OPENSSL" x509 -in "$cert" -noout -startdate -enddate)
+	before=${dates%%$'\n'*}
+	start=$(cert_time_epoch "${before#notBefore=}") || die "cannot read $cert start date"
+	end=$(cert_time_epoch "${dates##*notAfter=}") || die "cannot read $cert end date"
+	duration=$((end - start - days * 86400))
+	# OpenSSL can set notBefore and notAfter on adjacent wall-clock seconds.
+	[ "$duration" -ge 0 ] && [ "$duration" -le 1 ] ||
+		die "$cert was not issued for $days days"
+}
+
+cmd_sign_csr() (
+	local caller_dir=$1 name='' email='' days=$CERT_DAYS request_dir result_dir
+	local signing_fp encryption_fp approval ca_pass cert kind key_usage
+	local lock=ca-db/.sign-csr.lock
+	local -a dirs=() requests
+	shift
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--name) [ $# -ge 2 ] || die "--name needs a value"; name=$2; shift 2 ;;
+		--email) [ $# -ge 2 ] || die "--email needs a value"; email=$2; shift 2 ;;
+		--days) [ $# -ge 2 ] || die "--days needs a value"; days=$2; shift 2 ;;
+		--) shift; dirs+=("$@"); break ;;
+		-*) die "unknown option: $1" ;;
+		*) dirs+=("$1"); shift ;;
+		esac
+	done
+	[ -n "$name" ] || die "sign-csr requires --name"
+	check_name "$name"
+	[[ $name != *[[:cntrl:]]* ]] || die "name must not contain control characters"
+	check_email "$email" "sign-csr requires --email"
+	check_days "$days"
+	[ "${#days}" -le 9 ] || die "bad --days: $days"
+	[ -n "${dirs[0]:-}" ] && [ -n "${dirs[1]:-}" ] && [ -z "${dirs[2]+x}" ] ||
+		die "sign-csr requires REQUEST_DIR RESULT_DIR"
+	request_dir=${dirs[0]}
+	result_dir=${dirs[1]}
+	[[ $request_dir = /* ]] || request_dir=$caller_dir/$request_dir
+	[[ $result_dir = /* ]] || result_dir=$caller_dir/$result_dir
+	[ -d "$request_dir" ] || die "request directory not found: $request_dir"
+	while [[ $result_dir = */ && $result_dir != / ]]; do result_dir=${result_dir%/}; done
+	[ ! -e "$result_dir" ] && [ ! -L "$result_dir" ] ||
+		die "result destination already exists: $result_dir; choose a new directory"
+	[ -d "${result_dir%/*}/" ] && [ -w "${result_dir%/*}/" ] ||
+		die "result parent directory is missing or unwritable: ${result_dir%/*}/"
+
+	shopt -s nullglob dotglob
+	requests=("$request_dir"/*)
+	shopt -u dotglob
+	[ -n "${requests[1]+x}" ] && [ -z "${requests[2]+x}" ] ||
+		die "request directory must contain only the two CSR files"
+	for kind in signing encryption; do
+		[ -f "$request_dir/$kind.csr.pem" ] && [ ! -L "$request_dir/$kind.csr.pem" ] ||
+			die "request directory must contain regular $kind.csr.pem"
+	done
+	for cert in ca.key.pem ca.crt.pem ca-db/index.txt ca-db/serial; do
+		[ -f "$cert" ] || die "$SMIME_DIR/$cert not found: run '$PROG init' first or set SMIME_DIR"
+	done
+	[ -d ca-db/newcerts ] || die "$SMIME_DIR/ca-db/newcerts not found"
+	make_stage
+	signing_fp=$(check_mailbox_csr signing "$request_dir/signing.csr.pem") || exit 1
+	encryption_fp=$(check_mailbox_csr encryption "$request_dir/encryption.csr.pem") || exit 1
+	cmp -s "$STAGE/signing.pub.pem" "$STAGE/encryption.pub.pem" &&
+		die "signing and encryption must use different keys"
+
+	mkdir "$lock" || die "another sign-csr is using the CA database ($lock)"
+	trap 'rm -rf "$STAGE"; rmdir "$lock"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+
+	# A previously signed key must not mint another certificate on replay.
+	# Recover matching certificates from OpenSSL's archive, including after a
+	# run that committed only the first certificate or couldn't publish them.
+	for cert in ca-db/newcerts/*.pem; do
+		"$OPENSSL" x509 -in "$cert" -noout -pubkey >"$STAGE/db.pub.pem" ||
+			die "cannot read CA database certificate $cert"
+		for kind in signing encryption; do
+			mailbox_key_matches "$kind" "$STAGE/db.pub.pem" || continue
+			[ ! -e "$STAGE/$kind.crt.pem" ] || die "multiple CA database certificates use the $kind key"
+			check_mailbox_cert "$kind" "$cert" "$email" "$name" "$days"
+			"$OPENSSL" x509 -in "$cert" -out "$STAGE/$kind.crt.pem"
+		done
+	done
+	if [ ! -f "$STAGE/signing.crt.pem" ] || [ ! -f "$STAGE/encryption.crt.pem" ]; then
+		# OpenSSL gives the database's .attr file precedence over ca.cnf.
+		if [ -f ca-db/index.txt.attr ] && ! awk -F '=' '
+			$1 ~ /^[[:space:]]*unique_subject[[:space:]]*$/ {
+				if (tolower($2) !~ /^[[:space:]]*no([[:space:]]|$)/) exit 1
+			}
+		' ca-db/index.txt.attr; then
+			die "the CA database must allow shared subjects (unique_subject = no)"
+		fi
+		"$OPENSSL" x509 -in ca.crt.pem -noout -checkend $((days * 86400)) >/dev/null ||
+			die "the CA expires within $days days: lower --days or create a new CA"
+	fi
+	printf 'Mailbox: %s\nCommon name: %s\nValidity: %s days\n' "$email" "$name" "$days" >&2
+	printf 'Signing: named EC P-256, digitalSignature (SHA-256 CSR %s)\n' "$signing_fp" >&2
+	printf 'Encryption: RSA >=3072, keyEncipherment (SHA-256 CSR %s)\n' "$encryption_fp" >&2
+	printf 'Approve this pair? Type yes: ' >&2
+	IFS= read -r approval && [ "$approval" = yes ] || die "mailbox pair not approved"
+	if [ ! -f "$STAGE/signing.crt.pem" ] || [ ! -f "$STAGE/encryption.crt.pem" ]; then
+		read_secret ca_pass "CA key passphrase"
+		check_key_pass ca.key.pem "$ca_pass"
+		# Use the initialized CA's database and keys with our own policy.
+		# Do not inherit older ca.cnf settings that copy request extensions.
+		cat >"$STAGE/ca.cnf" <<'EOF'
+[ca]
+default_ca = mailbox_ca
+
+[mailbox_ca]
+database = ./ca-db/index.txt
+new_certs_dir = ./ca-db/newcerts
+certificate = ./ca.crt.pem
+private_key = ./ca.key.pem
+serial = ./ca-db/serial
+default_md = sha256
+policy = mailbox_policy
+unique_subject = no
+copy_extensions = none
+
+[mailbox_policy]
+commonName = supplied
+EOF
+		for kind in signing encryption; do
+			[ ! -f "$STAGE/$kind.crt.pem" ] || continue
+			case $kind in
+			signing) key_usage=digitalSignature ;;
+			encryption) key_usage=keyEncipherment ;;
+			esac
+			sign_leaf "$STAGE/ca.cnf" "$STAGE/$kind.csr.pem" "$STAGE/$kind.crt.pem" \
+				"$email" "$key_usage" "$days" "$ca_pass" -utf8 -subj "/CN=$name"
+			"$OPENSSL" x509 -in "$STAGE/$kind.crt.pem" -noout -pubkey >"$STAGE/db.pub.pem"
+			mailbox_key_matches "$kind" "$STAGE/db.pub.pem" ||
+				die "issued $kind certificate key mismatches its CSR"
+			check_mailbox_cert "$kind" "$STAGE/$kind.crt.pem" "$email" "$name" "$days"
+		done
+	fi
+	mkdir -- "$result_dir" || die "cannot create result directory: $result_dir"
+	for kind in signing encryption; do
+		(set -C; cat "$STAGE/$kind.crt.pem" >"$result_dir/$kind.crt.pem") ||
+			die "cannot publish the $kind certificate; retry with a new result directory"
+	done
+	printf 'Created %s/{signing,encryption}.crt.pem\n' "$result_dir"
+)
 
 cmd_export_p12() {
 	local base='' legacy='' out key_pass p12_pass
@@ -550,12 +787,14 @@ main() {
 	[ $# -gt 0 ] || { usage >&2; exit 2; }
 	case $1 in -h | --help | help) usage; exit 0 ;; esac
 	check_openssl
+	local cmd=$1 caller_dir
+	if [ "$cmd" = sign-csr ]; then caller_dir=$(pwd -P); fi
 	cd "$SMIME_DIR" || die "cannot cd to $SMIME_DIR"
-	local cmd=$1
 	shift
 	case $cmd in
 	init) cmd_init "$@" ;;
 	issue) cmd_issue "$@" ;;
+	sign-csr) cmd_sign_csr "$caller_dir" "$@" ;;
 	export-p12) cmd_export_p12 "$@" ;;
 	export-key) cmd_export_key "$@" ;;
 	cert-mail) cmd_cert_mail "$@" ;;

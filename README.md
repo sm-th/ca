@@ -71,6 +71,7 @@ completion works. `smime-ca list` shows every certificate with its expiry.
 | --- | --- |
 | `init [--name NAME] [--days N]` | `ca.key.pem`, `ca.crt.pem`, `ca.cer` (DER, for import), `ca.cnf`, `ca-db/`. CA subject is `CN=NAME Mail Root CA`, valid 10 years, limited to email by `extendedKeyUsage=emailProtection`. |
 | `issue signing\|encryption [--rsa] [--device DEVICE] [--email EMAIL] [--name NAME] [--days N]` | `EMAIL/KIND[-DEVICE].YYYYMMDD.{key.pem,csr.pem,crt.pem,p12}` signed by the CA, valid 1 year. `KIND` is `signing`, `encryption` (EC) or `encryption-rsa` (`--rsa`, RSA 3072). `--device` (e.g. `iphone`) names the device in the file names and the `.p12` friendly name only, not in the certificate. `EMAIL` is `--email` or `SMIME_EMAIL`. Refused if the CA expires earlier. |
+| `sign-csr --email EMAIL --name NAME [--days N] REQUEST_DIR RESULT_DIR` | Sign an externally generated P-256 signing CSR and RSA decryption CSR as one mailbox identity. Writes the two public certificates; never receives or generates the leaf private keys. |
 | `export-p12 CERT [--legacy]` | `CERT.p12`, or `CERT-legacy.p12` with SHA-1/3DES. Never for `ca`. |
 | `export-key CERT` | Unencrypted PKCS#8 PEM of the key on stdout, to be piped straight into the service that needs it. Refuses to write to a terminal and never exports `ca`. |
 | `cert-mail CERT [--encryption-cert CERT] [--to EMAIL] [--subject TEXT]` | Message signed with `CERT` on stdout: `From` is the address in `CERT`, `To` is `--to` or `SMIME_EMAIL`. With `--encryption-cert` (same address) the signature carries it and points to it with `SMIMEEncryptionKeyPreference` ([RFC 8551 §2.5.3](https://www.rfc-editor.org/rfc/rfc8551#section-2.5.3)), which Apple Mail needs. Signed with NSS `cmsutil`, which needs both private keys: asks for both passphrases (Enter = same). Checks that the attribute names the encryption certificate. A non-ASCII subject is RFC 2047 encoded. |
@@ -212,6 +213,28 @@ iOS 26 the certificate may show up only after editing the bot's contact (see
 certificate for encryption, remove it in the contact first.
 
 What the bot must do with these keys is in [Bot requirements](#bot-requirements).
+
+### Sign requests from an external provisioner
+
+Use this flow when another machine must retain the mailbox private keys.
+Transfer only `signing.csr.pem` (named-curve P-256) and `encryption.csr.pem`
+(RSA 3072 bits or more) in a request directory. From the computer with the
+existing CA, choose the mailbox address and subject name yourself:
+
+```bash
+SMIME_DIR="$HOME/mailkey" smime-ca sign-csr --email bot@example.com \
+  --name 'Mail Bot' --days 90 ~/mailbox-request ~/mailbox-signed
+```
+
+Check the two CSR fingerprints against the requesting machine over a trusted
+channel before approving. Only the CA passphrase is needed; the resulting
+`signing.crt.pem` and `encryption.crt.pem` go back to the requester. The output
+directory must not exist. Do not send the CA private key or CA database.
+
+If signing or publishing was interrupted, retry with the same requests,
+address, name and validity, but a new result directory. The command recovers
+matching certificates from the CA database and signs only the missing ones.
+Do not run `issue` concurrently against the same CA database.
 
 ### New CA
 
