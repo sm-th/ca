@@ -71,6 +71,7 @@ completion works. `smime-ca list` shows every certificate with its expiry.
 | --- | --- |
 | `init [--name NAME] [--days N]` | `ca.key.pem`, `ca.crt.pem`, `ca.cer` (DER, for import), `ca.cnf`, `ca-db/`. CA subject is `CN=NAME Mail Root CA`, valid 10 years, limited to email by `extendedKeyUsage=emailProtection`. |
 | `issue signing\|encryption [--rsa] [--device DEVICE] [--email EMAIL] [--name NAME] [--days N]` | `EMAIL/KIND[-DEVICE].YYYYMMDD.{key.pem,csr.pem,crt.pem,p12}` signed by the CA, valid 1 year. `KIND` is `signing`, `encryption` (EC) or `encryption-rsa` (`--rsa`, RSA 3072). `--device` (e.g. `iphone`) names the device in the file names and the `.p12` friendly name only, not in the certificate. `EMAIL` is `--email` or `SMIME_EMAIL`. Refused if the CA expires earlier. |
+| `sign-csr --email EMAIL --name NAME [--days N]` | Read one public mailbox request block from stdin. After terminal approval, print one response block containing the P-256 signing, RSA encryption, and public CA certificates on stdout. Never receives or generates the leaf private keys. |
 | `export-p12 CERT [--legacy]` | `CERT.p12`, or `CERT-legacy.p12` with SHA-1/3DES. Never for `ca`. |
 | `export-key CERT` | Unencrypted PKCS#8 PEM of the key on stdout, to be piped straight into the service that needs it. Refuses to write to a terminal and never exports `ca`. |
 | `cert-mail CERT [--encryption-cert CERT] [--to EMAIL] [--subject TEXT]` | Message signed with `CERT` on stdout: `From` is the address in `CERT`, `To` is `--to` or `SMIME_EMAIL`. With `--encryption-cert` (same address) the signature carries it and points to it with `SMIMEEncryptionKeyPreference` ([RFC 8551 §2.5.3](https://www.rfc-editor.org/rfc/rfc8551#section-2.5.3)), which Apple Mail needs. Signed with NSS `cmsutil`, which needs both private keys: asks for both passphrases (Enter = same). Checks that the attribute names the encryption certificate. A non-ASCII subject is RFC 2047 encoded. |
@@ -212,6 +213,48 @@ iOS 26 the certificate may show up only after editing the bot's contact (see
 certificate for encryption, remove it in the contact first.
 
 What the bot must do with these keys is in [Bot requirements](#bot-requirements).
+
+### Sign requests from an external provisioner
+
+Use this flow when another machine must retain the mailbox private keys. No
+files or directories are exchanged. On the CA machine, paste the requester's
+shell command into a terminal, or put its public request block into a
+here-document as below. Choose and verify the mailbox address and subject
+name yourself:
+
+```bash
+cat <<'MAILBOX_REQUEST' | SMIME_DIR="$HOME/mailkey" smime-ca sign-csr \
+  --email bot@example.com --name 'Mail Bot' --days 90
+-----BEGIN SMIME MAILBOX REQUEST-----
+<paste the request's Base64 body here>
+-----END SMIME MAILBOX REQUEST-----
+MAILBOX_REQUEST
+```
+
+Compare the mailbox address and both SHA-256 CSR fingerprints with the requester
+over a trusted channel. The terminal also shows `CA SHA-256 (DER):` followed by
+64 lowercase hexadecimal digits, before asking for approval. On first use, give
+that fingerprint to the requester over a trusted channel independent of the
+response block. The requester checks that the included CA certificate matches
+the independently obtained fingerprint before trusting it.
+
+Type `OK` at the terminal to approve, then enter the existing CA key passphrase
+if prompted. Neither answer comes from the pipe. Copy the entire `SMIME MAILBOX
+RESPONSE` block, including its marker lines, and paste it back into the
+provisioner's response prompt. Do not send private keys or the CA database.
+
+The request body is standard Base64 of two concatenated `CERTIFICATE REQUEST`
+PEMs: named-curve EC P-256 signing first and RSA 3072 or larger encryption
+second. It accepts 64- or 76-column Base64 wrapping with LF or CRLF. The
+complete request is limited to 16 KiB. The response body is standard Base64 of
+exactly three concatenated `CERTIFICATE` PEMs: signing, encryption, then the
+public CA certificate (`ca.crt.pem`).
+
+If signing or returning the response was interrupted, paste the same command
+and approve it again. With the same requests, address, name and validity, the
+command recovers matching certificates from the CA database and signs only the
+missing ones. A fully recovered pair does not need the passphrase again.
+Do not run `issue` concurrently against the same CA database.
 
 ### New CA
 
