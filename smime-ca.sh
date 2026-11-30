@@ -20,7 +20,7 @@ usage() {
 Usage:
   $PROG init [--name NAME] [--days N]
   $PROG issue signing|encryption [--rsa] [--device DEVICE] [--email EMAIL] [--name NAME] [--days N]
-  $PROG sign-csr --email EMAIL --name NAME [--days N] REQUEST_DIR RESULT_DIR
+  $PROG sign-csr --email EMAIL --name NAME [--days N]
   $PROG export-p12 CERT [--legacy]
   $PROG export-key CERT | COMMAND
   $PROG cert-mail CERT [--encryption-cert CERT] [--to EMAIL] [--subject TEXT] > mail.eml
@@ -38,11 +38,12 @@ issue       creates EMAIL/KIND[-DEVICE].YYYYMMDD.{key.pem,csr.pem,crt.pem,p12}, 
             Signing and encryption use separate keys, also for a bot.
             --device names the device the key is for (e.g. iphone); it goes into
             the file names and the .p12 friendly name, not into the certificate.
-sign-csr    signs signing.csr.pem (named EC P-256) and encryption.csr.pem
-            (RSA 3072 or larger) from REQUEST_DIR for the explicit mailbox.
-            Reviews both fingerprints, asks for 'yes' and then the CA key
-            passphrase if needed, and creates RESULT_DIR with the two public
-            certificates only. RESULT_DIR must not exist.
+sign-csr    reads a public SMIME MAILBOX REQUEST block on stdin: a named EC
+            P-256 signing CSR followed by an RSA (3072 or larger) encryption CSR.
+            Shows the mailbox and both SHA-256 fingerprints on stderr, requires
+            'OK' from the controlling terminal, and asks there for the CA key
+            passphrase if needed. Prints one SMIME MAILBOX RESPONSE block.
+            Does not receive or generate leaf private keys.
 export-p12  writes CERT.p12 again, e.g. after a failed issue; with --legacy writes
             CERT-legacy.p12 with SHA-1/3DES for importers that reject AES.
 export-key  prints the private key as unencrypted PKCS#8 PEM to stdout, for
@@ -403,13 +404,74 @@ cmd_issue() {
 	printf 'Created %s\n' "${outputs[*]}"
 }
 
+# Split one or two consecutive, identically labeled public armor blocks.
+# Reject everything outside the markers, including additional PEM objects.
+split_mailbox_armor() {
+	local label=$1 input=$2 first=$3 second=${4:-}
+	[ "$(LC_ALL=C tr -cd '\000' <"$input" | wc -c)" -eq 0 ] || return 1
+	LC_ALL=C awk -v begin="-----BEGIN $label-----" -v end="-----END $label-----" \
+		-v first="$first" -v second="$second" '
+		{ sub(/\r$/, "") }
+		!inside {
+			if ($0 != begin || closed == (second == "" ? 1 : 2)) exit 1
+			inside = 1
+			path = (closed ? second : first)
+			width = last = padded = 0
+			next
+		}
+		$0 == end {
+			if (!last) exit 1
+			close(path)
+			inside = 0
+			closed++
+			next
+		}
+		{
+			n = length($0)
+			if ($0 !~ /^[A-Za-z0-9+\/]+=?=?$/ || n > 76 || n % 4 ||
+			    (last && (padded || last != width || n > width ||
+			              (width != 64 && width != 76)))) exit 1
+			if (!last) width = n
+			last = n
+			padded = ($0 ~ /=/)
+			printf "%s", $0 > path
+		}
+		END { if (inside || closed != (second == "" ? 1 : 2)) exit 1 }
+	' "$input"
+}
+
+# A round trip also rejects misplaced padding and noncanonical padding bits:
+# some OpenSSL versions do not error on malformed base64.
+decode_mailbox_base64() {
+	"$OPENSSL" base64 -d -A -in "$1" -out "$2" &&
+		"$OPENSSL" base64 -A -in "$2" | cmp -s "$1" -
+}
+
+read_mailbox_request() {
+	head -c 16385 >"$STAGE/request.asc" || die "cannot read mailbox request"
+	[ "$(wc -c <"$STAGE/request.asc")" -le 16384 ] ||
+		die "mailbox request exceeds 16 KiB"
+	if ! split_mailbox_armor 'SMIME MAILBOX REQUEST' "$STAGE/request.asc" "$STAGE/request.b64" ||
+		! decode_mailbox_base64 "$STAGE/request.b64" "$STAGE/request.pem"; then
+		die "expected one SMIME MAILBOX REQUEST block on stdin"
+	fi
+	split_mailbox_armor 'CERTIFICATE REQUEST' "$STAGE/request.pem" \
+		"$STAGE/signing.b64" "$STAGE/encryption.b64" ||
+		die "mailbox request must contain exactly two CERTIFICATE REQUEST PEMs in role order"
+	local kind
+	for kind in signing encryption; do
+		decode_mailbox_base64 "$STAGE/$kind.b64" "$STAGE/$kind.der" ||
+			die "$kind CSR contains invalid base64"
+	done
+}
+
 # Snapshot the public request before approval. Some OpenSSL 3 versions report
 # failed request self-signature verification on stderr but still exit zero.
 check_mailbox_csr() {
 	local kind=$1 source=$2 stem="$STAGE/$1" result algorithm key
 	local rsa_bits='^Public-Key: \(([0-9]+) bit\)'
 	if ! result=$(LC_ALL=C "$OPENSSL" req -config /dev/null -in "$source" \
-		-inform PEM -verify -out "$stem.csr.pem" 2>&1) ||
+		-inform DER -verify -out "$stem.csr.pem" 2>&1) ||
 		[ "$result" != 'Certificate request self-signature verify OK' ]; then
 		die "$kind CSR self-signature verification failed"
 	fi
@@ -436,8 +498,10 @@ check_mailbox_csr() {
 			die "encryption CSR must use RSA 3072 or larger"
 		;;
 	esac
-	"$OPENSSL" req -config /dev/null -in "$stem.csr.pem" -outform DER |
-		"$OPENSSL" dgst -sha256 -r | awk '{ print $1 }'
+	"$OPENSSL" req -config /dev/null -in "$stem.csr.pem" -outform DER -out "$stem.checked.der" ||
+		die "cannot encode the $kind CSR"
+	cmp -s "$source" "$stem.checked.der" || die "$kind CSR contains unexpected DER data"
+	"$OPENSSL" dgst -sha256 -r "$stem.checked.der" | awk '{ print $1 }'
 }
 
 mailbox_key_matches() {
@@ -493,19 +557,17 @@ email:$email" ] || die "$cert does not have the exact $kind mailbox profile"
 }
 
 cmd_sign_csr() (
-	local caller_dir=$1 name='' email='' days=$CERT_DAYS request_dir result_dir
+	local name='' email='' days=$CERT_DAYS
 	local signing_fp encryption_fp approval ca_pass cert kind key_usage
 	local lock=ca-db/.sign-csr.lock
-	local -a dirs=() requests
-	shift
+	# Reserve stdout for the completed wire response, even if a helper logs.
+	exec 8>&1 1>&2
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--name) [ $# -ge 2 ] || die "--name needs a value"; name=$2; shift 2 ;;
 		--email) [ $# -ge 2 ] || die "--email needs a value"; email=$2; shift 2 ;;
 		--days) [ $# -ge 2 ] || die "--days needs a value"; days=$2; shift 2 ;;
-		--) shift; dirs+=("$@"); break ;;
-		-*) die "unknown option: $1" ;;
-		*) dirs+=("$1"); shift ;;
+		*) die "unknown argument: $1" ;;
 		esac
 	done
 	[ -n "$name" ] || die "sign-csr requires --name"
@@ -514,42 +576,28 @@ cmd_sign_csr() (
 	check_email "$email" "sign-csr requires --email"
 	check_days "$days"
 	[ "${#days}" -le 9 ] || die "bad --days: $days"
-	[ -n "${dirs[0]:-}" ] && [ -n "${dirs[1]:-}" ] && [ -z "${dirs[2]+x}" ] ||
-		die "sign-csr requires REQUEST_DIR RESULT_DIR"
-	request_dir=${dirs[0]}
-	result_dir=${dirs[1]}
-	[[ $request_dir = /* ]] || request_dir=$caller_dir/$request_dir
-	[[ $result_dir = /* ]] || result_dir=$caller_dir/$result_dir
-	[ -d "$request_dir" ] || die "request directory not found: $request_dir"
-	while [[ $result_dir = */ && $result_dir != / ]]; do result_dir=${result_dir%/}; done
-	[ ! -e "$result_dir" ] && [ ! -L "$result_dir" ] ||
-		die "result destination already exists: $result_dir; choose a new directory"
-	[ -d "${result_dir%/*}/" ] && [ -w "${result_dir%/*}/" ] ||
-		die "result parent directory is missing or unwritable: ${result_dir%/*}/"
-
-	shopt -s nullglob dotglob
-	requests=("$request_dir"/*)
-	shopt -u dotglob
-	[ -n "${requests[1]+x}" ] && [ -z "${requests[2]+x}" ] ||
-		die "request directory must contain only the two CSR files"
-	for kind in signing encryption; do
-		[ -f "$request_dir/$kind.csr.pem" ] && [ ! -L "$request_dir/$kind.csr.pem" ] ||
-			die "request directory must contain regular $kind.csr.pem"
-	done
 	for cert in ca.key.pem ca.crt.pem ca-db/index.txt ca-db/serial; do
 		[ -f "$cert" ] || die "$SMIME_DIR/$cert not found: run '$PROG init' first or set SMIME_DIR"
 	done
 	[ -d ca-db/newcerts ] || die "$SMIME_DIR/ca-db/newcerts not found"
 	make_stage
-	signing_fp=$(check_mailbox_csr signing "$request_dir/signing.csr.pem") || exit 1
-	encryption_fp=$(check_mailbox_csr encryption "$request_dir/encryption.csr.pem") || exit 1
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	read_mailbox_request
+	signing_fp=$(check_mailbox_csr signing "$STAGE/signing.der") || exit 1
+	encryption_fp=$(check_mailbox_csr encryption "$STAGE/encryption.der") || exit 1
+	[ "$signing_fp" != "$encryption_fp" ] || die "signing and encryption CSR fingerprints match"
 	cmp -s "$STAGE/signing.pub.pem" "$STAGE/encryption.pub.pem" &&
 		die "signing and encryption must use different keys"
 
+	# Neither piped stdin nor a redirected file may approve an issuance.
+	if ! { exec 9<>/dev/tty; } 2>/dev/null || [ ! -t 9 ]; then
+		die "sign-csr requires a controlling terminal for approval"
+	fi
+	shopt -s nullglob
+
 	mkdir "$lock" || die "another sign-csr is using the CA database ($lock)"
 	trap 'rm -rf "$STAGE"; rmdir "$lock"' EXIT
-	trap 'exit 130' INT
-	trap 'exit 143' TERM
 
 	# A previously signed key must not mint another certificate on replay.
 	# Recover matching certificates from OpenSSL's archive, including after a
@@ -579,10 +627,12 @@ cmd_sign_csr() (
 	printf 'Mailbox: %s\nCommon name: %s\nValidity: %s days\n' "$email" "$name" "$days" >&2
 	printf 'Signing: named EC P-256, digitalSignature (SHA-256 CSR %s)\n' "$signing_fp" >&2
 	printf 'Encryption: RSA >=3072, keyEncipherment (SHA-256 CSR %s)\n' "$encryption_fp" >&2
-	printf 'Approve this pair? Type yes: ' >&2
-	IFS= read -r approval && [ "$approval" = yes ] || die "mailbox pair not approved"
+	printf 'Approve this pair? Type OK: ' >&2
+	IFS= read -r -u 9 approval && [ "$approval" = OK ] || die "mailbox pair not approved"
 	if [ ! -f "$STAGE/signing.crt.pem" ] || [ ! -f "$STAGE/encryption.crt.pem" ]; then
-		read_secret ca_pass "CA key passphrase"
+		printf 'CA key passphrase: ' >&2
+		IFS= read -r -s -u 9 ca_pass || die "no CA passphrase input"
+		printf '\n' >&2
 		check_key_pass ca.key.pem "$ca_pass"
 		# Use the initialized CA's database and keys with our own policy.
 		# Do not inherit older ca.cnf settings that copy request extensions.
@@ -618,12 +668,15 @@ EOF
 			check_mailbox_cert "$kind" "$STAGE/$kind.crt.pem" "$email" "$name" "$days"
 		done
 	fi
-	mkdir -- "$result_dir" || die "cannot create result directory: $result_dir"
-	for kind in signing encryption; do
-		(set -C; cat "$STAGE/$kind.crt.pem" >"$result_dir/$kind.crt.pem") ||
-			die "cannot publish the $kind certificate; retry with a new result directory"
-	done
-	printf 'Created %s/{signing,encryption}.crt.pem\n' "$result_dir"
+	exec 9>&-
+	cat "$STAGE/signing.crt.pem" "$STAGE/encryption.crt.pem" >"$STAGE/response.pem"
+	"$OPENSSL" base64 -in "$STAGE/response.pem" -out "$STAGE/response.b64"
+	{
+		printf '%s\n' '-----BEGIN SMIME MAILBOX RESPONSE-----'
+		cat "$STAGE/response.b64"
+		printf '%s\n' '-----END SMIME MAILBOX RESPONSE-----'
+	} >"$STAGE/response.asc"
+	cat "$STAGE/response.asc" >&8
 )
 
 cmd_export_p12() {
@@ -787,14 +840,13 @@ main() {
 	[ $# -gt 0 ] || { usage >&2; exit 2; }
 	case $1 in -h | --help | help) usage; exit 0 ;; esac
 	check_openssl
-	local cmd=$1 caller_dir
-	if [ "$cmd" = sign-csr ]; then caller_dir=$(pwd -P); fi
+	local cmd=$1
 	cd "$SMIME_DIR" || die "cannot cd to $SMIME_DIR"
 	shift
 	case $cmd in
 	init) cmd_init "$@" ;;
 	issue) cmd_issue "$@" ;;
-	sign-csr) cmd_sign_csr "$caller_dir" "$@" ;;
+	sign-csr) cmd_sign_csr "$@" ;;
 	export-p12) cmd_export_p12 "$@" ;;
 	export-key) cmd_export_key "$@" ;;
 	cert-mail) cmd_cert_mail "$@" ;;
