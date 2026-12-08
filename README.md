@@ -74,7 +74,7 @@ completion works. `smime-ca list` shows every certificate with its expiry.
 
 | Command | Result |
 | --- | --- |
-| `init [--name NAME] [--days N]` | `ca.key.pem`, `ca.crt.pem`, `ca.cer` (DER, for import), `ca.cnf`, `ca-db/`. CA subject is `CN=NAME Mail Root CA`, valid 10 years by default, limited to email by `extendedKeyUsage=emailProtection` and to one level of intermediates by `pathlen:1`. |
+| `init [--subject /C=CC/O=ORG/CN=NAME \| --name NAME] [--days N]` | `ca.key.pem`, `ca.crt.pem`, `ca.cer` (DER, for import), `ca.cnf`, `ca-db/`. CA subject is `--subject` as given, otherwise `CN=NAME Mail Root CA`; valid 10 years by default, limited to email by `extendedKeyUsage=emailProtection` and to one level of intermediates by `pathlen:1`. |
 | `renew-root [--days N]` | Re-issues `ca.crt.pem` and `ca.cer` with the same key and subject, a new serial and validity (`CA_DAYS` by default), and `pathlen:1`. Archives the old certificates as `ca.YYYYMMDD.crt.pem` and `ca.YYYYMMDD.cer` (UTC); does not overwrite an existing archive. |
 | `sign-intermediate CSR --domain DOMAIN [--days N]` | Accepts only an EC P-256 CSR whose subject differs from the root's. Confirms the CSR subject, key and permitted mail domain, then signs it with the root and records it in `ca-db/`. Writes `intermediates/DOMAIN.YYYYMMDD.crt.pem` (lowercase domain and UTC date), without overwriting. Valid 365 days by default: there is no revocation, so the lifetime bounds misuse of a stolen intermediate key. Refused if the root expires sooner or still has `pathlen:0`. |
 | `issue signing\|encryption [--rsa] [--device DEVICE] [--email EMAIL] [--name NAME] [--days N]` | `EMAIL/KIND[-DEVICE].YYYYMMDD.{key.pem,csr.pem,crt.pem,p12}` signed by the CA, valid 1 year. `KIND` is `signing`, `encryption` (EC) or `encryption-rsa` (`--rsa`, RSA 3072). `--device` (e.g. `iphone`) names the device in the file names and the `.p12` friendly name only, not in the certificate. `EMAIL` is `--email` or `SMIME_EMAIL`. Refused if the CA expires earlier. |
@@ -131,7 +131,9 @@ DAY=$(date -u +%Y%m%d)    # the date issue puts in the file names (UTC), valid o
 ### First setup
 
 ```bash
-smime-ca init                                # the CA; asks for a new CA passphrase
+# The CA; asks for a new CA passphrase. Name the organisation, not a person,
+# and give the root a generation so a successor gets a different name.
+smime-ca init --subject '/C=TH/O=Example Org/CN=Example Org Mail Root CA R1'
 smime-ca issue signing --device thunderbird  # one per device
 smime-ca issue signing --device iphone
 smime-ca issue encryption --rsa              # one per address, installed everywhere

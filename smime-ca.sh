@@ -18,7 +18,7 @@ PROG=${0##*/}
 usage() {
 	cat <<EOF
 Usage:
-  $PROG init [--name NAME] [--days N]
+  $PROG init [--subject /C=CC/O=ORG/CN=NAME | --name NAME] [--days N]
   $PROG renew-root [--days N]
   $PROG sign-intermediate CSR --domain DOMAIN [--days N]
   $PROG issue signing|encryption [--rsa] [--device DEVICE] [--email EMAIL] [--name NAME] [--days N]
@@ -31,7 +31,9 @@ CERT is a certificate's path without extension, as printed by issue,
 e.g. bot@example.com/signing.20261029 (tab completion works).
 
 init        creates an S/MIME root CA (pathlen:1): ca.key.pem, ca.crt.pem,
-            ca.cer (DER, for import), ca.cnf, ca-db/.
+            ca.cer (DER, for import), ca.cnf, ca-db/. Subject: --subject as
+            given (e.g. /C=TH/O=Example Org/CN=Example Org Mail Root CA R1),
+            otherwise CN="NAME Mail Root CA".
 renew-root  re-issues the root with pathlen:1 using the same key and subject.
             Archives the old .crt.pem and .cer with the UTC date. Existing
             leaf certificates stay valid; replace the root on devices once.
@@ -236,15 +238,22 @@ EOF
 }
 
 cmd_init() {
-	local name=$SMIME_NAME days=$CA_DAYS ca_pass f
+	local name=$SMIME_NAME subject='' days=$CA_DAYS ca_pass f
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--name) [ $# -ge 2 ] || die "--name needs a value"; name=$2; shift 2 ;;
+		--subject) [ $# -ge 2 ] || die "--subject needs a value"; subject=$2; shift 2 ;;
 		--days) [ $# -ge 2 ] || die "--days needs a value"; days=$2; shift 2 ;;
 		*) die "unknown argument: $1" ;;
 		esac
 	done
-	check_name "$name"
+	if [ -n "$subject" ]; then
+		[[ $subject =~ ^(/[A-Za-z]+=[^/+=\\]+)+$ && $subject == */CN=* ]] ||
+			die "bad --subject '$subject': use /C=CC/O=ORG/CN=NAME, with a CN and no / + = or \\ in values"
+	else
+		check_name "$name"
+		subject="/CN=$name Mail Root CA"
+	fi
 	check_days "$days"
 	for f in ca.key.pem ca.crt.pem ca.cer ca.cnf ca-db; do
 		[ ! -e "$f" ] || die "$SMIME_DIR/$f already exists"
@@ -265,7 +274,7 @@ cmd_init() {
 		-sha256 \
 		-days "$days" \
 		-utf8 \
-		-subj "/CN=$name Mail Root CA" \
+		-subj "$subject" \
 		-out "$STAGE/ca.crt.pem" \
 		3< <(printf '%s\n' "$ca_pass")
 	"$OPENSSL" x509 -in "$STAGE/ca.crt.pem" -outform DER -out "$STAGE/ca.cer"
