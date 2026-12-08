@@ -19,7 +19,6 @@ usage() {
 	cat <<EOF
 Usage:
   $PROG init [--subject /C=CC/O=ORG/CN=NAME | --name NAME] [--days N]
-  $PROG renew-root [--days N]
   $PROG sign-intermediate CSR --domain DOMAIN [--days N]
   $PROG issue signing|encryption [--rsa] [--device DEVICE] [--email EMAIL] [--name NAME] [--days N]
   $PROG export-p12 CERT [--legacy]
@@ -34,9 +33,6 @@ init        creates an S/MIME root CA (pathlen:1): ca.key.pem, ca.crt.pem,
             ca.cer (DER, for import), ca.cnf, ca-db/. Subject: --subject as
             given (e.g. /C=TH/O=Example Org/CN=Example Org Mail Root CA R1),
             otherwise CN="NAME Mail Root CA".
-renew-root  re-issues the root with pathlen:1 using the same key and subject.
-            Archives the old .crt.pem and .cer with the UTC date. Existing
-            leaf certificates stay valid; replace the root on devices once.
 sign-intermediate
             signs a CSR for one bot mail domain (e.g. example.org).
             Confirms the subject, key and domain before signing. Writes
@@ -310,55 +306,6 @@ EOF
 	"$OPENSSL" x509 -in ca.crt.pem -noout -subject -dates -fingerprint -sha256
 }
 
-cmd_renew_root() {
-	local days=$CA_DAYS ca_pass old cert_pubkey key_pubkey serial f
-	while [ $# -gt 0 ]; do
-		case $1 in
-		--days) [ $# -ge 2 ] || die "--days needs a value"; days=$2; shift 2 ;;
-		*) die "unknown argument: $1" ;;
-		esac
-	done
-	check_days "$days"
-	need_files ca.key.pem ca.crt.pem ca.cer
-	old=ca.$(date -u '+%Y%m%d')
-	for f in "$old.crt.pem" "$old.cer"; do
-		[ ! -e "$f" ] && [ ! -L "$f" ] || die "$SMIME_DIR/$f already exists"
-	done
-
-	read_secret ca_pass "CA key passphrase"
-	cert_pubkey=$("$OPENSSL" x509 -in ca.crt.pem -noout -pubkey)
-	key_pubkey=$("$OPENSSL" pkey -in ca.key.pem -passin fd:3 -pubout \
-		3< <(printf '%s\n' "$ca_pass") 2>/dev/null) || die "wrong passphrase for ca.key.pem"
-	[ "$cert_pubkey" = "$key_pubkey" ] || die "ca.key.pem does not match ca.crt.pem"
-
-	make_stage
-	write_root_ext
-	serial=$("$OPENSSL" rand -hex 16)
-	# Re-sign the certificate rather than reconstructing its distinguished name.
-	"$OPENSSL" x509 \
-		-in ca.crt.pem \
-		-signkey ca.key.pem \
-		-passin fd:3 \
-		-sha256 \
-		-set_serial "0x$serial" \
-		-days "$days" \
-		-clrext \
-		-extfile "$STAGE/root.cnf" \
-		-extensions root \
-		-out "$STAGE/ca.crt.pem" \
-		3< <(printf '%s\n' "$ca_pass")
-	"$OPENSSL" x509 -in "$STAGE/ca.crt.pem" -outform DER -out "$STAGE/ca.cer"
-
-	# Archive both originals before replacing either live file. Hard links
-	# preserve the originals without leaving a gap or overwriting an archive.
-	ln ca.crt.pem "$old.crt.pem"
-	ln ca.cer "$old.cer"
-	mv "$STAGE/ca.crt.pem" ca.crt.pem
-	mv "$STAGE/ca.cer" ca.cer
-	"$OPENSSL" x509 -in ca.crt.pem -noout -subject -dates -fingerprint -sha256
-	printf '%s\n' 'Replace the old root on each device with the new ca.cer.'
-}
-
 cmd_sign_intermediate() {
 	local csr='' domain='' days=365 subject key answer out ca_pass constraints
 	while [ $# -gt 0 ]; do
@@ -376,7 +323,7 @@ cmd_sign_intermediate() {
 	need_files "$csr" ca.key.pem ca.crt.pem ca.cnf ca-db/index.txt ca-db/serial
 	constraints=$("$OPENSSL" x509 -in ca.crt.pem -noout -ext basicConstraints)
 	case $constraints in
-	*"pathlen:0"*) die "the root has pathlen:0: run '$PROG renew-root' first" ;;
+	*"pathlen:0"*) die "the root has pathlen:0 and cannot sign an intermediate: create a new CA" ;;
 	esac
 	out=intermediates/$domain.$(date -u '+%Y%m%d').crt.pem
 	[ ! -e "$out" ] && [ ! -L "$out" ] || die "$SMIME_DIR/$out already exists"
@@ -408,7 +355,7 @@ authorityKeyIdentifier = keyid:always
 EOF
 	mkdir -p intermediates
 	"$OPENSSL" x509 -in ca.crt.pem -noout -checkend $((days * 86400)) >/dev/null ||
-		die "the CA expires within $days days: lower --days or run '$PROG renew-root'"
+		die "the CA expires within $days days: lower --days"
 	"$OPENSSL" ca \
 		-config ca.cnf \
 		-extfile "$STAGE/intermediate.cnf" \
@@ -707,7 +654,6 @@ main() {
 	shift
 	case $cmd in
 	init) cmd_init "$@" ;;
-	renew-root) cmd_renew_root "$@" ;;
 	sign-intermediate) cmd_sign_intermediate "$@" ;;
 	issue) cmd_issue "$@" ;;
 	export-p12) cmd_export_p12 "$@" ;;
