@@ -19,25 +19,29 @@ usage() {
 	cat <<EOF
 Usage:
   $PROG init [--subject /C=CC/O=ORG/CN=NAME | --name NAME] [--days N]
-  $PROG sign-intermediate CSR --domain DOMAIN [--days N]
+  $PROG issue-intermediate --domain DOMAIN [--days N]
   $PROG issue signing|encryption [--rsa] [--device DEVICE] [--email EMAIL] [--name NAME] [--days N]
   $PROG export-p12 CERT [--legacy]
   $PROG export-key CERT | COMMAND
   $PROG cert-mail CERT [--encryption-cert CERT] [--to EMAIL] [--subject TEXT] > mail.eml
   $PROG list
 
-CERT is a certificate's path without extension, as printed by issue,
-e.g. bot@example.com/signing.20261029 (tab completion works).
+CERT is a certificate's path without extension, e.g.
+bot@example.com/signing.20261029 or intermediates/example.org.20261029.
 
 init        creates an S/MIME root CA (pathlen:1): ca.key.pem, ca.crt.pem,
             ca.cer (DER, for import), ca.cnf, ca-db/. Subject: --subject as
             given (e.g. /C=TH/O=Example Org/CN=Example Org Mail Root CA R1),
             otherwise CN="NAME Mail Root CA".
-sign-intermediate
-            signs a CSR for one bot mail domain (e.g. example.org).
-            Confirms the subject, key and domain before signing. Writes
-            intermediates/DOMAIN.YYYYMMDD.crt.pem; defaults to 365 days
-            and refuses to sign past the root's expiry.
+issue-intermediate
+            creates an encrypted EC P-256 key and signs a CA certificate
+            for one bot mail domain (e.g. example.org). Writes
+            intermediates/DOMAIN.YYYYMMDD.{key.pem,crt.pem}; defaults to 365
+            days and refuses to sign past the root's expiry.
+            Run on the CA computer. Both files stay there as the backup.
+            Stdout is a paste block containing the encrypted key, intermediate
+            certificate and ca.crt.pem (e.g. pipe to pbcopy). Paste it into the
+            service host's import script and enter the intermediate passphrase.
 issue       creates EMAIL/KIND[-DEVICE].YYYYMMDD.{key.pem,csr.pem,crt.pem,p12}, signed by the CA.
             KIND: signing (EC P-256, digitalSignature), encryption (EC P-256,
             keyAgreement) or, with --rsa, encryption-rsa (RSA 3072, keyEncipherment),
@@ -306,43 +310,70 @@ EOF
 	"$OPENSSL" x509 -in ca.crt.pem -noout -subject -dates -fingerprint -sha256
 }
 
-cmd_sign_intermediate() {
-	local csr='' domain='' days=365 subject key answer out ca_pass constraints
+# The root's C and O in -subj syntax, plus "CN=DOMAIN Mail CA YYYYMMDD".
+intermediate_subject() {
+	local line subject=''
+	while IFS= read -r line; do
+		[[ $line =~ ^[[:space:]]+(C|O)[[:space:]]+=[[:space:]](.*)$ ]] || continue
+		[[ ${BASH_REMATCH[2]} != *[/+=\\]* ]] ||
+			die "the root's ${BASH_REMATCH[1]} contains / + = or \\: create the root with init --subject"
+		subject+=/${BASH_REMATCH[1]}=${BASH_REMATCH[2]}
+	done < <("$OPENSSL" x509 -in ca.crt.pem -noout -subject -nameopt multiline,sname,utf8,-esc_msb)
+	printf '%s/CN=%s Mail CA %s\n' "$subject" "$1" "$2"
+}
+
+cmd_issue_intermediate() {
+	local domain='' days=365 constraints now day end base f ca_pass key_pass subject
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--domain) [ $# -ge 2 ] || die "--domain needs a value"; domain=$2; shift 2 ;;
 		--days) [ $# -ge 2 ] || die "--days needs a value"; days=$2; shift 2 ;;
-		-*) die "unknown option: $1" ;;
-		*) [ -z "$csr" ] || die "unexpected argument: $1"; csr=$1; shift ;;
+		*) die "unexpected argument: $1" ;;
 		esac
 	done
-	[ -n "$csr" ] || die "usage: $PROG sign-intermediate CSR --domain DOMAIN [--days N]"
 	check_domain "$domain"
 	domain=$(printf '%s' "$domain" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+	# The required " Mail CA YYYYMMDD" suffix takes 17 of the CN's 64 bytes.
+	[ "${#domain}" -le 47 ] || die "--domain is too long for the certificate common name"
 	check_days "$days"
-	need_files "$csr" ca.key.pem ca.crt.pem ca.cnf ca-db/index.txt ca-db/serial
+	need_files ca.key.pem ca.crt.pem ca.cnf ca-db/index.txt ca-db/serial
 	constraints=$("$OPENSSL" x509 -in ca.crt.pem -noout -ext basicConstraints)
 	case $constraints in
 	*"pathlen:0"*) die "the root has pathlen:0 and cannot sign an intermediate: create a new CA" ;;
 	esac
-	out=intermediates/$domain.$(date -u '+%Y%m%d').crt.pem
-	[ ! -e "$out" ] && [ ! -L "$out" ] || die "$SMIME_DIR/$out already exists"
+	read -r now day <<< "$(date -u '+%s %Y%m%d')"
+	base=intermediates/$domain.$day
+	for f in "$base.key.pem" "$base.crt.pem"; do
+		[ ! -e "$f" ] && [ ! -L "$f" ] || die "$SMIME_DIR/$f already exists"
+	done
+	# Reject lifetimes beyond X.509's four-digit year range before multiplying.
+	if [ "${#days}" -gt 7 ] ||
+		! "$OPENSSL" x509 -in ca.crt.pem -noout -checkend "$((days * 86400))" >/dev/null; then
+		die "the CA expires within $days days: lower --days or create a new CA"
+	fi
+	# Pin the expiry to the time checked above, not the later time of signing.
+	end=$((now + days * 86400))
+	end=$(date -u -d "@$end" '+%Y%m%d%H%M%SZ' 2>/dev/null ||
+		date -u -r "$end" '+%Y%m%d%H%M%SZ')
+	subject=$(intermediate_subject "$domain" "$day") || exit 1
 
-	# Sign the same request that was displayed, even if the input file changes.
-	make_stage
-	cp -- "$csr" "$STAGE/intermediate.csr.pem"
-	subject=$("$OPENSSL" req -in "$STAGE/intermediate.csr.pem" -noout -subject -nameopt RFC2253)
-	[ "$subject" != "$("$OPENSSL" x509 -in ca.crt.pem -noout -subject -nameopt RFC2253)" ] ||
-		die "$csr: the subject equals the root's"
-	# Same key type as the root and the signing certificates, known to work with iOS Mail.
-	key=$("$OPENSSL" req -in "$STAGE/intermediate.csr.pem" -noout -pubkey |
-		"$OPENSSL" pkey -pubin -noout -text_pub)
-	[[ $key == *"ASN1 OID: prime256v1"* ]] || die "$csr: the intermediate key must be EC P-256"
-	printf 'CSR %s\nKey: EC P-256\nPermitted email domain: %s\n' "$subject" "$domain" >&2
-	IFS= read -r -p 'Sign this intermediate? [y/N] ' answer || die "not signing"
-	case $answer in y | Y) ;; *) die "not signing" ;; esac
 	read_secret ca_pass "CA key passphrase"
 	check_key_pass ca.key.pem "$ca_pass"
+	read_secret key_pass "New $base key passphrase" confirm
+	[ -n "$key_pass" ] || die "empty passphrase"
+
+	make_stage
+	new_key "$STAGE/intermediate.key.pem" "$key_pass"
+	"$OPENSSL" req \
+		-new \
+		-config /dev/null \
+		-key "$STAGE/intermediate.key.pem" \
+		-passin fd:3 \
+		-sha256 \
+		-utf8 \
+		-subj "$subject" \
+		-out "$STAGE/intermediate.csr.pem" \
+		3< <(printf '%s\n' "$key_pass")
 
 	cat >"$STAGE/intermediate.cnf" <<EOF
 [intermediate]
@@ -354,23 +385,28 @@ subjectKeyIdentifier = hash
 authorityKeyIdentifier = keyid:always
 EOF
 	mkdir -p intermediates
-	"$OPENSSL" x509 -in ca.crt.pem -noout -checkend $((days * 86400)) >/dev/null ||
-		die "the CA expires within $days days: lower --days"
+	for f in "$base.key.pem" "$base.crt.pem"; do
+		[ ! -e "$f" ] && [ ! -L "$f" ] || die "$SMIME_DIR/$f already exists"
+	done
 	"$OPENSSL" ca \
 		-config ca.cnf \
 		-extfile "$STAGE/intermediate.cnf" \
 		-extensions intermediate \
-		-days "$days" \
+		-enddate "$end" \
 		-in "$STAGE/intermediate.csr.pem" \
 		-out "$STAGE/intermediate.crt.pem" \
 		-passin fd:3 \
 		-preserveDN \
 		-notext \
 		-batch \
-		3< <(printf '%s\n' "$ca_pass")
-	mv -n "$STAGE/intermediate.crt.pem" "$out"
-	[ ! -e "$STAGE/intermediate.crt.pem" ] || die "$SMIME_DIR/$out already exists"
-	printf 'Created %s\n' "$out"
+		3< <(printf '%s\n' "$ca_pass") >&2
+	for f in key.pem crt.pem; do
+		mv -n "$STAGE/intermediate.$f" "$base.$f"
+		[ ! -e "$STAGE/intermediate.$f" ] || die "$SMIME_DIR/$base.$f already exists"
+	done
+	printf 'Created %s %s\n' "$base.key.pem" "$base.crt.pem" >&2
+	"$OPENSSL" x509 -in "$base.crt.pem" -noout -subject -issuer -enddate >&2
+	cat -- "$base.key.pem" "$base.crt.pem" ca.crt.pem
 }
 
 cmd_issue() {
@@ -516,7 +552,13 @@ cmd_export_p12() {
 cmd_export_key() {
 	local key_pass
 	[ $# -eq 1 ] || die "usage: $PROG export-key CERT | COMMAND"
-	check_base "$1"
+	case $1 in
+	intermediates/*)
+		[[ $1 =~ ^intermediates/[a-z0-9.-]+\.[0-9]{8}$ ]] ||
+			die "bad intermediate name '$1': use intermediates/DOMAIN.YYYYMMDD"
+		;;
+	*) check_base "$1" ;;
+	esac
 	need_files "$1.key.pem"
 	[ ! -t 1 ] || die "refusing to print an unencrypted private key to the terminal; pipe it into the service that needs it"
 	read_secret key_pass "$1 key passphrase"
@@ -654,7 +696,7 @@ main() {
 	shift
 	case $cmd in
 	init) cmd_init "$@" ;;
-	sign-intermediate) cmd_sign_intermediate "$@" ;;
+	issue-intermediate) cmd_issue_intermediate "$@" ;;
 	issue) cmd_issue "$@" ;;
 	export-p12) cmd_export_p12 "$@" ;;
 	export-key) cmd_export_key "$@" ;;
