@@ -37,8 +37,8 @@ renew-root  re-issues the root with pathlen:1 using the same key and subject.
             leaf certificates stay valid; replace the root on devices once.
 sign-intermediate
             signs a CSR for one bot mail domain (e.g. example.org).
-            Confirms the subject and domain before signing. Writes
-            intermediates/DOMAIN.YYYYMMDD.crt.pem; defaults to 1095 days
+            Confirms the subject, key and domain before signing. Writes
+            intermediates/DOMAIN.YYYYMMDD.crt.pem; defaults to 365 days
             and refuses to sign past the root's expiry.
 issue       creates EMAIL/KIND[-DEVICE].YYYYMMDD.{key.pem,csr.pem,crt.pem,p12}, signed by the CA.
             KIND: signing (EC P-256, digitalSignature), encryption (EC P-256,
@@ -351,7 +351,7 @@ cmd_renew_root() {
 }
 
 cmd_sign_intermediate() {
-	local csr='' domain='' days=1095 subject key answer out ca_pass constraints
+	local csr='' domain='' days=365 subject key answer out ca_pass constraints
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--domain) [ $# -ge 2 ] || die "--domain needs a value"; domain=$2; shift 2 ;;
