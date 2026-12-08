@@ -232,20 +232,24 @@ device. Do not use `renew-root` if the root key may be compromised.
 ### Delegate one bot mail domain
 
 Use one intermediate per bot mail domain so bots can renew their certificates
-without access to the root key. Generate the intermediate key and a PEM CSR
-with a common name on the system that will issue certificates for that
-domain. Transfer only the CSR to the root CA system:
+without access to the root key. Generate an EC P-256 intermediate key and a
+PEM CSR with a common name different from the root's on the system that will
+issue certificates for that domain. Transfer only the CSR to the root CA system:
 
 ```bash
 smime-ca sign-intermediate /path/to/example.org.csr.pem --domain example.org
 ```
 
-Confirm the CSR subject and domain, then enter the root passphrase. Return the
-resulting `intermediates/example.org.$DAY.crt.pem` to the system that holds the
-intermediate key. The intermediate can issue S/MIME certificates only for
-mailboxes at `example.org` (not subdomains) and cannot issue further CAs.
-Recipients trust the root, not the intermediate; include the intermediate
-in the certificate chain when presenting a mailbox certificate.
+Confirm the CSR subject, key and domain, then enter the root passphrase. Return
+the resulting `intermediates/example.org.$DAY.crt.pem` to the system that holds
+the intermediate key. Verifiers accept S/MIME certificates from it only for
+mailboxes at `example.org` (not subdomains), and reject a CA it issues in a
+leaf's chain (`pathlen:0`). Like the root, it is limited to email protection:
+Apple and NSS (Thunderbird) reject TLS server and client certificates under it,
+but Apple's code-signing policy does not check this limit, so on macOS trust
+the root for S/MIME only. Recipients trust the root, not the intermediate;
+include the intermediate in the certificate chain when presenting a mailbox
+certificate.
 
 ### New CA
 

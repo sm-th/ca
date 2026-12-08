@@ -351,7 +351,7 @@ cmd_renew_root() {
 }
 
 cmd_sign_intermediate() {
-	local csr='' domain='' days=1095 subject answer out ca_pass constraints
+	local csr='' domain='' days=1095 subject key answer out ca_pass constraints
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--domain) [ $# -ge 2 ] || die "--domain needs a value"; domain=$2; shift 2 ;;
@@ -376,7 +376,13 @@ cmd_sign_intermediate() {
 	make_stage
 	cp -- "$csr" "$STAGE/intermediate.csr.pem"
 	subject=$("$OPENSSL" req -in "$STAGE/intermediate.csr.pem" -noout -subject -nameopt RFC2253)
-	printf 'CSR %s\nPermitted email domain: %s\n' "$subject" "$domain" >&2
+	[ "$subject" != "$("$OPENSSL" x509 -in ca.crt.pem -noout -subject -nameopt RFC2253)" ] ||
+		die "$csr: the subject equals the root's"
+	# Same key type as the root and the signing certificates, known to work with iOS Mail.
+	key=$("$OPENSSL" req -in "$STAGE/intermediate.csr.pem" -noout -pubkey |
+		"$OPENSSL" pkey -pubin -noout -text_pub)
+	[[ $key == *"ASN1 OID: prime256v1"* ]] || die "$csr: the intermediate key must be EC P-256"
+	printf 'CSR %s\nKey: EC P-256\nPermitted email domain: %s\n' "$subject" "$domain" >&2
 	IFS= read -r -p 'Sign this intermediate? [y/N] ' answer || die "not signing"
 	case $answer in y | Y) ;; *) die "not signing" ;; esac
 	read_secret ca_pass "CA key passphrase"
