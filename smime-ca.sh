@@ -18,7 +18,8 @@ PROG=${0##*/}
 usage() {
 	cat <<EOF
 Usage:
-  $PROG init [--name NAME] [--days N]
+  $PROG init [--subject /C=CC/O=ORG/CN=NAME | --name NAME] [--days N]
+  $PROG sign-intermediate CSR --domain DOMAIN [--days N]
   $PROG issue signing|encryption [--rsa] [--device DEVICE] [--email EMAIL] [--name NAME] [--days N]
   $PROG export-p12 CERT [--legacy]
   $PROG export-key CERT | COMMAND
@@ -28,7 +29,15 @@ Usage:
 CERT is a certificate's path without extension, as printed by issue,
 e.g. bot@example.com/signing.20261029 (tab completion works).
 
-init        creates ca.key.pem, ca.crt.pem, ca.cer (DER, for import), ca.cnf, ca-db/.
+init        creates an S/MIME root CA (pathlen:1): ca.key.pem, ca.crt.pem,
+            ca.cer (DER, for import), ca.cnf, ca-db/. Subject: --subject as
+            given (e.g. /C=TH/O=Example Org/CN=Example Org Mail Root CA R1),
+            otherwise CN="NAME Mail Root CA".
+sign-intermediate
+            signs a CSR for one bot mail domain (e.g. example.org).
+            Confirms the subject, key and domain before signing. Writes
+            intermediates/DOMAIN.YYYYMMDD.crt.pem; defaults to 365 days
+            and refuses to sign past the root's expiry.
 issue       creates EMAIL/KIND[-DEVICE].YYYYMMDD.{key.pem,csr.pem,crt.pem,p12}, signed by the CA.
             KIND: signing (EC P-256, digitalSignature), encryption (EC P-256,
             keyAgreement) or, with --rsa, encryption-rsa (RSA 3072, keyEncipherment),
@@ -47,7 +56,7 @@ cert-mail   prints a message signed with CERT to stdout (From: the address in CE
             carries that certificate and points to it with SMIMEEncryptionKeyPreference,
             so mail clients, Apple Mail included, encrypt to it. Signed with NSS
             cmsutil; asks for both keys' passphrases.
-list        shows every *.crt.pem in the directory and in EMAIL/ subdirectories.
+list        shows each *.crt.pem in the directory, EMAIL/ and intermediates/.
 
 Environment:
   SMIME_DIR    working directory (default: current directory)
@@ -97,6 +106,13 @@ check_name() {
 check_email() {
 	local re='^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$'
 	[[ $1 =~ $re ]] || die "bad email '$1': $2"
+}
+
+check_domain() {
+	local label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+	local re="^$label(\.$label)+$"
+	[ "${#1}" -le 253 ] && [[ $1 =~ $re ]] ||
+		die "bad --domain '$1': use a DNS domain such as example.org"
 }
 
 check_base() {
@@ -206,16 +222,34 @@ make_stage() {
 	trap 'rm -rf "$STAGE"' EXIT
 }
 
+write_root_ext() {
+	cat >"$STAGE/root.cnf" <<'EOF'
+[root]
+basicConstraints = critical,CA:TRUE,pathlen:1
+keyUsage = critical,keyCertSign,cRLSign
+extendedKeyUsage = emailProtection
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+EOF
+}
+
 cmd_init() {
-	local name=$SMIME_NAME days=$CA_DAYS ca_pass f
+	local name=$SMIME_NAME subject='' days=$CA_DAYS ca_pass f
 	while [ $# -gt 0 ]; do
 		case $1 in
 		--name) [ $# -ge 2 ] || die "--name needs a value"; name=$2; shift 2 ;;
+		--subject) [ $# -ge 2 ] || die "--subject needs a value"; subject=$2; shift 2 ;;
 		--days) [ $# -ge 2 ] || die "--days needs a value"; days=$2; shift 2 ;;
 		*) die "unknown argument: $1" ;;
 		esac
 	done
-	check_name "$name"
+	if [ -n "$subject" ]; then
+		[[ $subject =~ ^(/[A-Za-z]+=[^/+=\\]+)+$ && $subject == */CN=* ]] ||
+			die "bad --subject '$subject': use /C=CC/O=ORG/CN=NAME, with a CN and no / + = or \\ in values"
+	else
+		check_name "$name"
+		subject="/CN=$name Mail Root CA"
+	fi
 	check_days "$days"
 	for f in ca.key.pem ca.crt.pem ca.cer ca.cnf ca-db; do
 		[ ! -e "$f" ] || die "$SMIME_DIR/$f already exists"
@@ -226,20 +260,17 @@ cmd_init() {
 
 	make_stage
 	new_key "$STAGE/ca.key.pem" "$ca_pass"
+	write_root_ext
 	"$OPENSSL" req \
 		-new -x509 \
-		-config /dev/null \
+		-config "$STAGE/root.cnf" \
+		-extensions root \
 		-key "$STAGE/ca.key.pem" \
 		-passin fd:3 \
 		-sha256 \
 		-days "$days" \
 		-utf8 \
-		-subj "/CN=$name Mail Root CA" \
-		-addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
-		-addext "keyUsage=critical,keyCertSign,cRLSign" \
-		-addext "extendedKeyUsage=emailProtection" \
-		-addext "subjectKeyIdentifier=hash" \
-		-addext "authorityKeyIdentifier=keyid:always" \
+		-subj "$subject" \
 		-out "$STAGE/ca.crt.pem" \
 		3< <(printf '%s\n' "$ca_pass")
 	"$OPENSSL" x509 -in "$STAGE/ca.crt.pem" -outform DER -out "$STAGE/ca.cer"
@@ -273,6 +304,73 @@ EOF
 		mv "$STAGE/$f" "$f"
 	done
 	"$OPENSSL" x509 -in ca.crt.pem -noout -subject -dates -fingerprint -sha256
+}
+
+cmd_sign_intermediate() {
+	local csr='' domain='' days=365 subject key answer out ca_pass constraints
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--domain) [ $# -ge 2 ] || die "--domain needs a value"; domain=$2; shift 2 ;;
+		--days) [ $# -ge 2 ] || die "--days needs a value"; days=$2; shift 2 ;;
+		-*) die "unknown option: $1" ;;
+		*) [ -z "$csr" ] || die "unexpected argument: $1"; csr=$1; shift ;;
+		esac
+	done
+	[ -n "$csr" ] || die "usage: $PROG sign-intermediate CSR --domain DOMAIN [--days N]"
+	check_domain "$domain"
+	domain=$(printf '%s' "$domain" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+	check_days "$days"
+	need_files "$csr" ca.key.pem ca.crt.pem ca.cnf ca-db/index.txt ca-db/serial
+	constraints=$("$OPENSSL" x509 -in ca.crt.pem -noout -ext basicConstraints)
+	case $constraints in
+	*"pathlen:0"*) die "the root has pathlen:0 and cannot sign an intermediate: create a new CA" ;;
+	esac
+	out=intermediates/$domain.$(date -u '+%Y%m%d').crt.pem
+	[ ! -e "$out" ] && [ ! -L "$out" ] || die "$SMIME_DIR/$out already exists"
+
+	# Sign the same request that was displayed, even if the input file changes.
+	make_stage
+	cp -- "$csr" "$STAGE/intermediate.csr.pem"
+	subject=$("$OPENSSL" req -in "$STAGE/intermediate.csr.pem" -noout -subject -nameopt RFC2253)
+	[ "$subject" != "$("$OPENSSL" x509 -in ca.crt.pem -noout -subject -nameopt RFC2253)" ] ||
+		die "$csr: the subject equals the root's"
+	# Same key type as the root and the signing certificates, known to work with iOS Mail.
+	key=$("$OPENSSL" req -in "$STAGE/intermediate.csr.pem" -noout -pubkey |
+		"$OPENSSL" pkey -pubin -noout -text_pub)
+	[[ $key == *"ASN1 OID: prime256v1"* ]] || die "$csr: the intermediate key must be EC P-256"
+	printf 'CSR %s\nKey: EC P-256\nPermitted email domain: %s\n' "$subject" "$domain" >&2
+	IFS= read -r -p 'Sign this intermediate? [y/N] ' answer || die "not signing"
+	case $answer in y | Y) ;; *) die "not signing" ;; esac
+	read_secret ca_pass "CA key passphrase"
+	check_key_pass ca.key.pem "$ca_pass"
+
+	cat >"$STAGE/intermediate.cnf" <<EOF
+[intermediate]
+basicConstraints = critical,CA:TRUE,pathlen:0
+keyUsage = critical,keyCertSign,cRLSign
+extendedKeyUsage = emailProtection
+nameConstraints = critical,permitted;email:$domain
+subjectKeyIdentifier = hash
+authorityKeyIdentifier = keyid:always
+EOF
+	mkdir -p intermediates
+	"$OPENSSL" x509 -in ca.crt.pem -noout -checkend $((days * 86400)) >/dev/null ||
+		die "the CA expires within $days days: lower --days"
+	"$OPENSSL" ca \
+		-config ca.cnf \
+		-extfile "$STAGE/intermediate.cnf" \
+		-extensions intermediate \
+		-days "$days" \
+		-in "$STAGE/intermediate.csr.pem" \
+		-out "$STAGE/intermediate.crt.pem" \
+		-passin fd:3 \
+		-preserveDN \
+		-notext \
+		-batch \
+		3< <(printf '%s\n' "$ca_pass")
+	mv -n "$STAGE/intermediate.crt.pem" "$out"
+	[ ! -e "$STAGE/intermediate.crt.pem" ] || die "$SMIME_DIR/$out already exists"
+	printf 'Created %s\n' "$out"
 }
 
 cmd_issue() {
@@ -538,6 +636,7 @@ cmd_cert_mail() {
 
 cmd_list() {
 	local f state
+	# The one-level glob covers mailbox directories and intermediates/.
 	for f in *.crt.pem */*.crt.pem; do
 		[ -e "$f" ] || continue
 		if "$OPENSSL" x509 -in "$f" -noout -checkend 0 >/dev/null; then state=valid; else state=EXPIRED; fi
@@ -555,6 +654,7 @@ main() {
 	shift
 	case $cmd in
 	init) cmd_init "$@" ;;
+	sign-intermediate) cmd_sign_intermediate "$@" ;;
 	issue) cmd_issue "$@" ;;
 	export-p12) cmd_export_p12 "$@" ;;
 	export-key) cmd_export_key "$@" ;;

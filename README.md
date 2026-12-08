@@ -2,7 +2,9 @@
 
 A small personal certificate authority for S/MIME mail. It creates a root CA
 and issues separate signing and encryption certificates, packed as `.p12` for
-import into mail clients; a mail bot gets the same pair.
+import into mail clients; a mail bot gets the same pair. A name-constrained
+intermediate CA lets a bot's mail domain issue its own S/MIME certificates
+without access to the root key.
 
 - Keys: EC P-256 (RSA 3072 for `issue encryption --rsa`), stored as encrypted
   PKCS#8 (AES-256-CBC, PBKDF2-HMAC-SHA256, 600000 iterations).
@@ -51,6 +53,8 @@ its own directory outside this repository and run the tool from there.
 ```
 mailkey/
   ca.key.pem ca.crt.pem ca.cer ca.cnf ca-db/      the CA (ca.key.pem never leaves this directory)
+  intermediates/
+    example.org.20261030.crt.pem
   you@example.com/
     signing-iphone.20261030.{key.pem,csr.pem,crt.pem,p12}
     signing-thunderbird.20261030.*
@@ -69,12 +73,13 @@ completion works. `smime-ca list` shows every certificate with its expiry.
 
 | Command | Result |
 | --- | --- |
-| `init [--name NAME] [--days N]` | `ca.key.pem`, `ca.crt.pem`, `ca.cer` (DER, for import), `ca.cnf`, `ca-db/`. CA subject is `CN=NAME Mail Root CA`, valid 10 years, limited to email by `extendedKeyUsage=emailProtection`. |
+| `init [--subject /C=CC/O=ORG/CN=NAME \| --name NAME] [--days N]` | `ca.key.pem`, `ca.crt.pem`, `ca.cer` (DER, for import), `ca.cnf`, `ca-db/`. CA subject is `--subject` as given, otherwise `CN=NAME Mail Root CA`; valid 10 years by default, limited to email by `extendedKeyUsage=emailProtection` and to one level of intermediates by `pathlen:1`. |
+| `sign-intermediate CSR --domain DOMAIN [--days N]` | Accepts only an EC P-256 CSR whose subject differs from the root's. Confirms the CSR subject, key and permitted mail domain, then signs it with the root and records it in `ca-db/`. Writes `intermediates/DOMAIN.YYYYMMDD.crt.pem` (lowercase domain and UTC date), without overwriting. Valid 365 days by default: there is no revocation, so the lifetime bounds misuse of a stolen intermediate key. Refused if the root expires sooner or has `pathlen:0` (roots made before `pathlen:1`: create a new CA). |
 | `issue signing\|encryption [--rsa] [--device DEVICE] [--email EMAIL] [--name NAME] [--days N]` | `EMAIL/KIND[-DEVICE].YYYYMMDD.{key.pem,csr.pem,crt.pem,p12}` signed by the CA, valid 1 year. `KIND` is `signing`, `encryption` (EC) or `encryption-rsa` (`--rsa`, RSA 3072). `--device` (e.g. `iphone`) names the device in the file names and the `.p12` friendly name only, not in the certificate. `EMAIL` is `--email` or `SMIME_EMAIL`. Refused if the CA expires earlier. |
 | `export-p12 CERT [--legacy]` | `CERT.p12`, or `CERT-legacy.p12` with SHA-1/3DES. Never for `ca`. |
 | `export-key CERT` | Unencrypted PKCS#8 PEM of the key on stdout, to be piped straight into the service that needs it. Refuses to write to a terminal and never exports `ca`. |
 | `cert-mail CERT [--encryption-cert CERT] [--to EMAIL] [--subject TEXT]` | Message signed with `CERT` on stdout: `From` is the address in `CERT`, `To` is `--to` or `SMIME_EMAIL`. With `--encryption-cert` (same address) the signature carries it and points to it with `SMIMEEncryptionKeyPreference` ([RFC 8551 §2.5.3](https://www.rfc-editor.org/rfc/rfc8551#section-2.5.3)), which Apple Mail needs. Signed with NSS `cmsutil`, which needs both private keys: asks for both passphrases (Enter = same). Checks that the attribute names the encryption certificate. A non-ASCII subject is RFC 2047 encoded. |
-| `list` | Serial, subject, expiry, SAN and key usage of every `*.crt.pem` in the directory and in `EMAIL/`, marked `valid` or `EXPIRED`. |
+| `list` | Serial, subject, expiry, SAN and key usage of every `*.crt.pem` in the directory, in `EMAIL/`, and in `intermediates/`, marked `valid` or `EXPIRED`. |
 
 `issue` asks for the CA passphrase (checked immediately), a new key passphrase
 and a `.p12` export passphrase (empty = same as the key). All prompts come
@@ -124,7 +129,9 @@ DAY=$(date -u +%Y%m%d)    # the date issue puts in the file names (UTC), valid o
 ### First setup
 
 ```bash
-smime-ca init                                # the CA; asks for a new CA passphrase
+# The CA; asks for a new CA passphrase. Name the organisation, not a person,
+# and give the root a generation so a successor gets a different name.
+smime-ca init --subject '/C=TH/O=Example Org/CN=Example Org Mail Root CA R1'
 smime-ca issue signing --device thunderbird  # one per device
 smime-ca issue signing --device iphone
 smime-ca issue encryption --rsa              # one per address, installed everywhere
@@ -213,11 +220,34 @@ certificate for encryption, remove it in the contact first.
 
 What the bot must do with these keys is in [Bot requirements](#bot-requirements).
 
+### Delegate one bot mail domain
+
+Use one intermediate per bot mail domain so bots can renew their certificates
+without access to the root key. Generate an EC P-256 intermediate key and a
+PEM CSR with a common name different from the root's on the system that will
+issue certificates for that domain. Transfer only the CSR to the root CA system:
+
+```bash
+smime-ca sign-intermediate /path/to/example.org.csr.pem --domain example.org
+```
+
+Confirm the CSR subject, key and domain, then enter the root passphrase. Return
+the resulting `intermediates/example.org.$DAY.crt.pem` to the system that holds
+the intermediate key. Verifiers accept S/MIME certificates from it only for
+mailboxes at `example.org` (not subdomains), and reject a CA it issues in a
+leaf's chain (`pathlen:0`). Like the root, it is limited to email protection:
+Apple and NSS (Thunderbird) reject TLS server and client certificates under it,
+but Apple's code-signing policy does not check this limit, so on macOS trust
+the root for S/MIME only. Recipients trust the root, not the intermediate;
+include the intermediate in the certificate chain when presenting a mailbox
+certificate.
+
 ### New CA
 
-Create a new CA when the old one expires, its key may be compromised, or it
-lacks `extendedKeyUsage=emailProtection` (hand-made CAs). A new CA means new
-certificates for everyone, so switch over in steps:
+Create a new CA when the old one expires, its key may be compromised, it
+lacks `extendedKeyUsage=emailProtection` (hand-made CAs), or it has
+`pathlen:0` and must sign an intermediate (roots made before `pathlen:1`).
+A new CA means new certificates for everyone, so switch over in steps:
 
 1. Create it in a **new directory**; never run `init` over the old one (it
    refuses anyway). On an offline machine copy `smime-ca.sh` of the pinned
