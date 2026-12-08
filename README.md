@@ -65,17 +65,16 @@ mailkey/
 ```
 
 Each address has its own directory. File names are `KIND[-DEVICE].YYYYMMDD`
-(UTC date of issue); intermediates use `intermediates/DOMAIN.YYYYMMDD`.
-`CERT` is a certificate path without extension, e.g.
-`you@example.com/signing-iphone.20261030`; tab completion works.
-`smime-ca list` shows every certificate with its expiry.
+(UTC date of issue). `CERT` in the commands is this path without extension, as
+`issue` prints it, e.g. `you@example.com/signing-iphone.20261030`; tab
+completion works. `smime-ca list` shows every certificate with its expiry.
 
 ## Commands
 
 | Command | Result |
 | --- | --- |
 | `init [--subject /C=CC/O=ORG/CN=NAME \| --name NAME] [--days N]` | `ca.key.pem`, `ca.crt.pem`, `ca.cer` (DER, for import), `ca.cnf`, `ca-db/`. CA subject is `--subject` as given, otherwise `CN=NAME Mail Root CA`; valid 10 years by default, limited to email by `extendedKeyUsage=emailProtection` and to one level of intermediates by `pathlen:1`. |
-| `issue-intermediate --domain DOMAIN [--days N]` | Generates an encrypted EC P-256 key and signs a name-constrained S/MIME CA certificate for `DOMAIN`, recorded in `ca-db/`. Saves `intermediates/DOMAIN.YYYYMMDD.{key.pem,crt.pem}` (lowercase domain and UTC date), without overwriting, and prints the encrypted key, intermediate certificate and root certificate as one PEM paste block to stdout. Valid 365 days by default: there is no revocation, so the lifetime bounds misuse of a stolen intermediate key. Refused if the root expires sooner or has `pathlen:0` (roots made before `pathlen:1`: create a new CA). |
+| `issue-intermediate --domain DOMAIN [--days N]` | `intermediates/DOMAIN.YYYYMMDD.{key.pem,crt.pem}` (lowercase domain and UTC date): an encrypted EC P-256 key and a name-constrained S/MIME CA certificate for `DOMAIN`, recorded in `ca-db/`. Valid 365 days by default: there is no revocation, so the lifetime bounds misuse of a stolen intermediate key. Refused if the root expires sooner or has `pathlen:0` (roots made before `pathlen:1`: create a new CA). |
 | `issue signing\|encryption [--rsa] [--device DEVICE] [--email EMAIL] [--name NAME] [--days N]` | `EMAIL/KIND[-DEVICE].YYYYMMDD.{key.pem,csr.pem,crt.pem,p12}` signed by the CA, valid 1 year. `KIND` is `signing`, `encryption` (EC) or `encryption-rsa` (`--rsa`, RSA 3072). `--device` (e.g. `iphone`) names the device in the file names and the `.p12` friendly name only, not in the certificate. `EMAIL` is `--email` or `SMIME_EMAIL`. Refused if the CA expires earlier. |
 | `export-p12 CERT [--legacy]` | `CERT.p12`, or `CERT-legacy.p12` with SHA-1/3DES. Never for `ca`. |
 | `export-key CERT` | Unencrypted PKCS#8 PEM of the key on stdout, to be piped straight into the service that needs it. Refuses to write to a terminal and never exports `ca`. |
@@ -224,28 +223,16 @@ What the bot must do with these keys is in [Bot requirements](#bot-requirements)
 ### Delegate one bot mail domain
 
 Use one intermediate per bot mail domain so bots can renew their certificates
-without access to the root key. Run on the CA computer (macOS example):
+without access to the root key:
 
 ```bash
-smime-ca issue-intermediate --domain example.org | pbcopy
+smime-ca issue-intermediate --domain example.org
 ```
 
-Enter the root passphrase, then choose and confirm an intermediate key
-passphrase. The command sends status and certificate details to stderr, so
-the clipboard gets just the paste block: the passphrase-encrypted
-intermediate key, intermediate certificate and `ca.crt.pem`, in that order.
-Keep `intermediates/example.org.$DAY.key.pem` and
-`intermediates/example.org.$DAY.crt.pem` on the CA computer as the backup.
-
-Paste the block into the service host's import script. The script asks for
-the intermediate key passphrase, decrypts the key and stores it there.
-If the service host is reachable through a pipe, you can instead pipe the
-decrypted key directly to its key importer and provide the two certificates
-separately:
-
-```bash
-smime-ca export-key "intermediates/example.org.$DAY" | <command that imports the intermediate key on the service host>
-```
+It asks for the CA passphrase and a new passphrase for the intermediate key,
+and writes `intermediates/example.org.$DAY.key.pem` and `.crt.pem`. Give the
+service that issues the mailbox certificates the key file, its passphrase,
+the certificate and `ca.crt.pem`; keep the files here as the backup.
 
 Verifiers accept S/MIME certificates from this intermediate only for mailboxes
 at `example.org` (not subdomains), and reject a CA it issues in a leaf's chain

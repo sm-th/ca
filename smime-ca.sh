@@ -26,22 +26,18 @@ Usage:
   $PROG cert-mail CERT [--encryption-cert CERT] [--to EMAIL] [--subject TEXT] > mail.eml
   $PROG list
 
-CERT is a certificate's path without extension, e.g.
-bot@example.com/signing.20261029 or intermediates/example.org.20261029.
+CERT is a certificate's path without extension, as printed by issue,
+e.g. bot@example.com/signing.20261029 (tab completion works).
 
 init        creates an S/MIME root CA (pathlen:1): ca.key.pem, ca.crt.pem,
             ca.cer (DER, for import), ca.cnf, ca-db/. Subject: --subject as
             given (e.g. /C=TH/O=Example Org/CN=Example Org Mail Root CA R1),
             otherwise CN="NAME Mail Root CA".
 issue-intermediate
-            creates an encrypted EC P-256 key and signs a CA certificate
-            for one bot mail domain (e.g. example.org). Writes
-            intermediates/DOMAIN.YYYYMMDD.{key.pem,crt.pem}; defaults to 365
-            days and refuses to sign past the root's expiry.
-            Run on the CA computer. Both files stay there as the backup.
-            Stdout is a paste block containing the encrypted key, intermediate
-            certificate and ca.crt.pem (e.g. pipe to pbcopy). Paste it into the
-            service host's import script and enter the intermediate passphrase.
+            creates an encrypted EC P-256 key and a CA certificate for one
+            bot mail domain (e.g. example.org): intermediates/DOMAIN.YYYYMMDD.
+            {key.pem,crt.pem}; defaults to 365 days and refuses to sign past
+            the root's expiry.
 issue       creates EMAIL/KIND[-DEVICE].YYYYMMDD.{key.pem,csr.pem,crt.pem,p12}, signed by the CA.
             KIND: signing (EC P-256, digitalSignature), encryption (EC P-256,
             keyAgreement) or, with --rsa, encryption-rsa (RSA 3072, keyEncipherment),
@@ -399,14 +395,13 @@ EOF
 		-preserveDN \
 		-notext \
 		-batch \
-		3< <(printf '%s\n' "$ca_pass") >&2
+		3< <(printf '%s\n' "$ca_pass")
 	for f in key.pem crt.pem; do
 		mv -n "$STAGE/intermediate.$f" "$base.$f"
 		[ ! -e "$STAGE/intermediate.$f" ] || die "$SMIME_DIR/$base.$f already exists"
 	done
-	printf 'Created %s %s\n' "$base.key.pem" "$base.crt.pem" >&2
-	"$OPENSSL" x509 -in "$base.crt.pem" -noout -subject -issuer -enddate >&2
-	cat -- "$base.key.pem" "$base.crt.pem" ca.crt.pem
+	"$OPENSSL" x509 -in "$base.crt.pem" -noout -serial -subject -issuer -dates
+	printf 'Created %s %s\n' "$base.key.pem" "$base.crt.pem"
 }
 
 cmd_issue() {
@@ -552,13 +547,7 @@ cmd_export_p12() {
 cmd_export_key() {
 	local key_pass
 	[ $# -eq 1 ] || die "usage: $PROG export-key CERT | COMMAND"
-	case $1 in
-	intermediates/*)
-		[[ $1 =~ ^intermediates/[a-z0-9.-]+\.[0-9]{8}$ ]] ||
-			die "bad intermediate name '$1': use intermediates/DOMAIN.YYYYMMDD"
-		;;
-	*) check_base "$1" ;;
-	esac
+	check_base "$1"
 	need_files "$1.key.pem"
 	[ ! -t 1 ] || die "refusing to print an unencrypted private key to the terminal; pipe it into the service that needs it"
 	read_secret key_pass "$1 key passphrase"
